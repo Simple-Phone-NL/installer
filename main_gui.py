@@ -461,7 +461,7 @@ class ROMInstallerGUI(QMainWindow):
         right_layout.addWidget(self.btn_update_files)
         
         right_layout.addStretch()
-        
+         
         # Bottom: Log viewer
         log_label = QLabel("Status Log")
         log_label.setStyleSheet("font-weight: bold; font-size: 12px;")
