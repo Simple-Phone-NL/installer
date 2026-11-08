@@ -1,771 +1,1277 @@
 #!/usr/bin/env python3
-"""Custom ROM Multi-Device Installer GUI - Main Application."""
-import sys
+"""Custom ROM Multi-Device Installer GUI - Main Application.
+
+Architecture notes (responsiveness & performance):
+
+    1. Every adb / fastboot call is blocking, so all of them run inside
+       background QThreads. The GUI thread only receives signals and repaints.
+       Device operations such as `wait-for-device` or `sideload` can therefore
+       never freeze the window ("Not Responding").
+
+    2. External commands are invoked with an argv list and shell=False, so no
+       cmd.exe hop is involved, and CREATE_NO_WINDOW suppresses the console
+       window flash. On Windows this removes a fixed per-call overhead and
+       eliminates shell quoting defects entirely.
+
+    3. The device poller caches the model name per serial and only queries
+       getprop once per device, with a backoff on failures, instead of
+       spawning a subprocess for every device on every scan cycle.
+
+    4. The device table is refreshed incrementally (serial -> row index, O(n))
+       instead of the previous nested O(n^2) traversal.
+
+    5. The log widget caps its block count, so a long session cannot slow down
+       rendering through an ever-growing document.
+"""
+
+from __future__ import annotations
+
+import html
 import os
-
-# Bootstrap: Ensure directory structure exists
-def bootstrap_directories():
-    """Create required directories if they don't exist."""
-    os.makedirs("core", exist_ok=True)
-    os.makedirs("gui", exist_ok=True)
-    os.makedirs("downloads", exist_ok=True)
-    
-    # Create __init__.py files
-    for init_file in ["core/__init__.py", "gui/__init__.py"]:
-        if not os.path.exists(init_file):
-            with open(init_file, "w") as f:
-                f.write(f'"""Package initialized."""\n')
-
-bootstrap_directories()
-
-# Now import PyQt6 and our modules
-from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QTableWidget, QTableWidgetItem, QTextEdit, QCheckBox,
-    QHeaderView, QSplitter, QLabel, QProgressBar, QMessageBox, QComboBox, QGroupBox
-)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize
-from PyQt6.QtGui import QColor, QFont, QIcon
-import subprocess
 import re
-from typing import Dict, List, Tuple, Callable, Optional
+import subprocess
+import sys
+import threading
 import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+# --------------------------------------------------------------------------- #
+# Constants
+# --------------------------------------------------------------------------- #
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APT_DIR = os.path.join(BASE_DIR, "apt")
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+
+IS_WINDOWS = os.name == "nt"
+# Suppress the console window of child processes (Windows only).
+CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
+
+# Polling and timeout tuning
+SCAN_INTERVAL_SECONDS = 2.0      # device poll interval
+SCAN_TIMEOUT_SECONDS = 8         # timeout for lightweight scan commands
+CMD_TIMEOUT_SECONDS = 30         # timeout for regular device commands
+FLASH_TIMEOUT_SECONDS = 300      # timeout for flashing a single image
+SIDELOAD_TIMEOUT_SECONDS = 3600  # timeout for sideload (large package)
+RECOVERY_WAIT_SECONDS = 90       # max wait for recovery to come back online
+NAME_RETRY_BACKOFF = 10.0        # seconds between failed model lookups
+
+MAX_LOG_BLOCKS = 2000            # paragraphs kept by the log widget
+
+# Log colouring (same semantics as the ANSI palette used by installer.py)
+LOG_COLORS = {
+    "info": "#3A3A3A",      # plain information
+    "progress": "#00838F",  # cyan: work in progress
+    "success": "#1B8A2F",   # green: succeeded
+    "error": "#C62828",     # red: failed
+    "notice": "#FFC000",    # bright yellow + bold: manual step required
+}
+LOG_BOLD_LEVELS = {"notice", "success", "error"}
+
+# Device mode -> display label (values are already the labels we want)
+MODE_LABEL = {
+    "ADB": "ADB",
+    "Recovery": "Recovery",
+    "Fastboot": "Fastboot",
+    "Sideload": "Sideload",
+    "Unauthorized": "Unauthorized",
+    "Offline": "Offline",
+}
+
+# Device mode -> table text colour
+MODE_COLORS = {
+    "ADB": "#1B8A2F",
+    "Recovery": "#1565C0",
+    "Fastboot": "#E65100",
+    "Sideload": "#6A1B9A",
+    "Unauthorized": "#C62828",
+    "Offline": "#757575",
+}
+
+UPDATE_FILES = {
+    "splash.img": "https://updates.simplephone.nl/builds/parts/splash.img",
+    "recovery.img": "https://updates.simplephone.nl/builds/parts/recovery.img",
+    "software.zip": "https://updates.simplephone.nl/builds/parts/software.zip",
+}
 
 
-# Device Manager class
+def ensure_directories() -> None:
+    """Make sure the directories required at runtime exist."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    for pkg in ("core", "gui"):
+        pkg_dir = os.path.join(BASE_DIR, pkg)
+        os.makedirs(pkg_dir, exist_ok=True)
+        init_file = os.path.join(pkg_dir, "__init__.py")
+        if not os.path.exists(init_file):
+            with open(init_file, "w", encoding="utf-8") as fh:
+                fh.write('"""Package initialized."""\n')
+
+
+def human_size(num_bytes: float) -> str:
+    """Format a byte count into a human readable string."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(num_bytes) < 1024.0 or unit == "GB":
+            return f"{num_bytes:.0f} {unit}" if unit == "B" else f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.1f} GB"
+
+
+# --------------------------------------------------------------------------- #
+# Device manager
+# --------------------------------------------------------------------------- #
+
 class DeviceManager:
-    """Manages adb/fastboot operations."""
-    
-    def __init__(self, download_dir: str = "downloads"):
-        self.adb = os.path.join("apt", "adb")
-        self.fastboot = os.path.join("apt", "fastboot")
+    """Wraps adb / fastboot invocation.
+
+    Every method in this class is **blocking** and must be called from a
+    background thread. Never call these from the Qt GUI thread, or the window
+    will stop responding.
+    """
+
+    def __init__(self, download_dir: str = DOWNLOAD_DIR) -> None:
+        self.adb = os.path.join(APT_DIR, "adb" + EXE_SUFFIX)
+        self.fastboot = os.path.join(APT_DIR, "fastboot" + EXE_SUFFIX)
         self.download_dir = download_dir
-        
-        if not os.path.exists(download_dir):
-            os.makedirs(download_dir)
-    
-    def run_command(self, cmd: str, device_serial=None) -> Tuple[bool, str]:
-        """Run a command and return (success, output)."""
+
+        ensure_directories()
+
+        self._name_cache: Dict[str, str] = {}      # serial -> model
+        self._name_attempt: Dict[str, float] = {}  # serial -> last getprop try
+        self._fb_attempt: Dict[str, float] = {}    # serial -> last getvar try
+        self._cache_lock = threading.Lock()
+
+    # ---------------- low level execution ---------------- #
+
+    @staticmethod
+    def _run(argv: List[str], timeout: int) -> Tuple[bool, str]:
+        """Run one command (no shell) and return (success, combined output)."""
         try:
-            if device_serial:
-                device_serial = device_serial.strip()
-            if device_serial and not cmd.startswith(self.fastboot) and " -s " not in cmd:
-                if cmd.startswith(self.adb):
-                    cmd = cmd.replace(self.adb, f"{self.adb} -s {device_serial}", 1)
-                else:
-                    cmd = f"{cmd} -s {device_serial}"
-            
-            result = subprocess.run(
-                cmd,
-                shell=True,
+            proc = subprocess.run(
+                argv,
                 capture_output=True,
                 text=True,
-                timeout=30
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=CREATE_NO_WINDOW,
             )
-            
-            output = result.stdout + result.stderr
-            success = result.returncode == 0
-            return success, output
         except subprocess.TimeoutExpired:
-            return False, "Command timed out"
-        except Exception as e:
-            return False, str(e)
+            return False, f"Command timed out after {timeout}s: {' '.join(argv)}"
+        except FileNotFoundError:
+            return False, f"Executable not found: {argv[0]}"
+        except OSError as exc:
+            return False, f"Failed to launch command: {exc}"
+        output = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode == 0, output
 
-    def run_command_stream(
-        self,
-        cmd: str,
-        device_serial=None,
-        progress_callback: Optional[Callable[[int], None]] = None,
-        line_parser: Optional[Callable[[str], Optional[int]]] = None,
-    ) -> Tuple[bool, str]:
-        """Run a command, streaming output; optionally report progress from lines."""
+    @staticmethod
+    def _kill_quietly(proc: subprocess.Popen) -> None:
         try:
-            if device_serial:
-                device_serial = device_serial.strip()
-            if device_serial and not cmd.startswith(self.fastboot) and " -s " not in cmd:
-                if cmd.startswith(self.adb):
-                    cmd = cmd.replace(self.adb, f"{self.adb} -s {device_serial}", 1)
-                else:
-                    cmd = f"{cmd} -s {device_serial}"
+            proc.kill()
+        except Exception:  # noqa: BLE001 - nothing useful to do on the exit path
+            pass
 
+    def _run_stream(
+        self,
+        argv: List[str],
+        timeout: Optional[int] = None,
+        on_line: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Run a command while streaming its output line by line.
+
+        A watchdog timer enforces the timeout bound. Text mode uses universal
+        newlines, so progress output advanced with '\\r' (as produced by
+        `adb sideload`) is split into lines and reported in real time.
+        """
+        try:
             proc = subprocess.Popen(
-                cmd,
-                shell=True,
+                argv,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                creationflags=CREATE_NO_WINDOW,
             )
-            output_lines = []
-            last_percent = -1
+        except FileNotFoundError:
+            return False, f"Executable not found: {argv[0]}"
+        except OSError as exc:
+            return False, f"Failed to launch command: {exc}"
 
-            while proc.stdout is not None:
+        timed_out = threading.Event()
+
+        def _watchdog() -> None:
+            timed_out.set()
+            self._kill_quietly(proc)
+
+        timer: Optional[threading.Timer] = None
+        if timeout:
+            timer = threading.Timer(timeout, _watchdog)
+            timer.daemon = True
+            timer.start()
+
+        collected: List[str] = []
+        try:
+            assert proc.stdout is not None
+            while True:
                 line = proc.stdout.readline()
                 if line:
-                    output_lines.append(line)
-                    if line_parser and progress_callback:
-                        percent = line_parser(line)
-                        if percent is not None and percent != last_percent:
-                            last_percent = percent
-                            progress_callback(percent)
-                elif proc.poll() is not None:
+                    collected.append(line)
+                    if on_line is not None:
+                        try:
+                            on_line(line)
+                        except Exception:  # noqa: BLE001 - never break the command
+                            pass
+                    continue
+                if proc.poll() is not None:
                     break
-
+        finally:
+            # Drain any remaining buffered output so nothing is lost.
+            try:
+                if proc.stdout is not None:
+                    rest = proc.stdout.read()
+                    if rest:
+                        collected.append(rest)
+            except Exception:  # noqa: BLE001
+                pass
             if proc.stdout is not None:
-                remaining = proc.stdout.read()
-                if remaining:
-                    output_lines.append(remaining)
-                    if line_parser and progress_callback:
-                        for rem_line in remaining.splitlines(keepends=True):
-                            percent = line_parser(rem_line)
-                            if percent is not None and percent != last_percent:
-                                last_percent = percent
-                                progress_callback(percent)
+                try:
+                    proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if timer is not None:
+                timer.cancel()
 
-            output = "".join(output_lines)
-            return proc.returncode == 0, output
-        except Exception as e:
-            return False, str(e)
+        output = "".join(collected)
+        if timed_out.is_set():
+            return False, output + f"\nCommand timed out after {timeout}s: {' '.join(argv)}"
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            self._kill_quietly(proc)
+        return proc.returncode == 0, output
+
+    def _adb(self, serial: Optional[str], *args: str,
+             timeout: int = CMD_TIMEOUT_SECONDS) -> Tuple[bool, str]:
+        argv = [self.adb]
+        if serial:
+            argv += ["-s", serial]
+        argv += list(args)
+        return self._run(argv, timeout)
+
+    def _fastboot(self, serial: Optional[str], *args: str,
+                  timeout: int = CMD_TIMEOUT_SECONDS) -> Tuple[bool, str]:
+        argv = [self.fastboot]
+        if serial:
+            argv += ["-s", serial]
+        argv += list(args)
+        return self._run(argv, timeout)
+
+    # ---------------- device enumeration ---------------- #
+
+    def list_adb_devices(self) -> Dict[str, str]:
+        """Return {serial: state}, e.g. {'ABC123': 'device'}."""
+        ok, output = self._run([self.adb, "devices"], SCAN_TIMEOUT_SECONDS)
+        if not ok:
+            return {}
+        states: Dict[str, str] = {}
+        for raw in output.splitlines()[1:]:
+            line = raw.strip()
+            if not line or line.startswith("*"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                states[parts[0]] = parts[1]
+        return states
+
+    def list_fastboot_devices(self) -> List[str]:
+        """Return the serials of devices currently in fastboot mode."""
+        ok, output = self._run([self.fastboot, "devices"], SCAN_TIMEOUT_SECONDS)
+        if not ok:
+            return []
+        devices: List[str] = []
+        for raw in output.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("*"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "fastboot":
+                devices.append(parts[0])
+            elif len(parts) == 1 and parts[0] != "?":
+                devices.append(parts[0])
+        return devices
+
+    @staticmethod
+    def resolve_mode(adb_status: str) -> str:
+        """Map an `adb devices` state string onto our internal mode name."""
+        status = (adb_status or "").lower()
+        if status == "device":
+            return "ADB"
+        if status == "recovery":
+            return "Recovery"
+        if status == "sideload":
+            return "Sideload"
+        if status == "unauthorized":
+            return "Unauthorized"
+        return "Offline"
+
+    def get_device_state(self, serial: str) -> str:
+        """Determine the mode a given device is currently in."""
+        if serial in self.list_fastboot_devices():
+            return "Fastboot"
+        return self.resolve_mode(self.list_adb_devices().get(serial, ""))
+
+    # ---------------- model name (cached) ---------------- #
+
+    def get_device_name(self, serial: str, force: bool = False) -> Optional[str]:
+        """Look up the device model, cached permanently with failure backoff."""
+        with self._cache_lock:
+            if serial in self._name_cache:
+                return self._name_cache[serial]
+            if not force:
+                last = self._name_attempt.get(serial)
+                if last is not None and (time.monotonic() - last) < NAME_RETRY_BACKOFF:
+                    return None
+            self._name_attempt[serial] = time.monotonic()
+
+        ok, output = self._adb(
+            serial, "shell", "getprop", "ro.product.model",
+            timeout=SCAN_TIMEOUT_SECONDS,
+        )
+        name = output.strip() if ok else ""
+        if name:
+            with self._cache_lock:
+                self._name_cache[serial] = name
+            return name
+        return None
+
+    def get_fastboot_product(self, serial: str, force: bool = False) -> Optional[str]:
+        """Read the product name via `getvar` while in fastboot (cached)."""
+        with self._cache_lock:
+            if serial in self._name_cache:
+                return self._name_cache[serial]
+            if not force:
+                last = self._fb_attempt.get(serial)
+                if last is not None and (time.monotonic() - last) < NAME_RETRY_BACKOFF:
+                    return None
+            self._fb_attempt[serial] = time.monotonic()
+
+        ok, output = self._fastboot(serial, "getvar", "product",
+                                    timeout=SCAN_TIMEOUT_SECONDS)
+        if not ok:
+            return None
+        for line in output.splitlines():
+            line = line.strip()
+            if line.lower().startswith("product:"):
+                name = line.split(":", 1)[1].strip()
+                if name:
+                    with self._cache_lock:
+                        self._name_cache[serial] = name
+                    return name
+        return None
+
+    # ---------------- device operations ---------------- #
+    # Uniform signature: (serial, progress_cb, log_cb) -> (success, output)
+
+    @staticmethod
+    def _noop(_msg: str) -> None:
+        return None
+
+    def reboot_bootloader(
+        self,
+        serial: str,
+        progress_cb: Optional[Callable[[int], None]] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Reboot a device from ADB into the bootloader."""
+        log = log_cb or self._noop
+        log(f"{serial}: rebooting to Fastboot...")
+        ok, output = self._adb(serial, "reboot", "bootloader")
+        if ok:
+            log(f"{serial}: bootloader reboot command sent")
+        return ok, output
+
+    def reboot_recovery(
+        self,
+        serial: str,
+        progress_cb: Optional[Callable[[int], None]] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Reboot a device into Recovery, adapting to its current mode.
+
+        The original implementation ran an unbounded `adb wait-for-device` on
+        the Qt GUI thread -- that was the direct cause of the "Not Responding"
+        freeze. Its command string also carried a stray trailing quote, and the
+        `-s` selector was appended after the subcommand, so the ADB path could
+        never succeed. This version dispatches on the current mode and replaces
+        the unbounded wait with a bounded poll.
+        """
+        log = log_cb or self._noop
+        state = self.get_device_state(serial)
+        log(f"{serial}: current mode is {MODE_LABEL.get(state, state)}")
+
+        if state == "Fastboot":
+            ok, output = self._fastboot(serial, "reboot", "recovery",
+                                        timeout=CMD_TIMEOUT_SECONDS)
+            if not ok:
+                return False, ("'fastboot reboot recovery' failed: "
+                               + output.strip())
+            log(f"{serial}: Fastboot -> Recovery command sent")
+
+            ok_wait, wait_detail = self._wait_for_adb(serial, RECOVERY_WAIT_SECONDS)
+            if ok_wait:
+                log(f"{serial}: ADB is back online ({wait_detail}), confirming recovery")
+                self._adb(serial, "reboot", "recovery")
+            else:
+                log(f"{serial}: ADB did not come back within {RECOVERY_WAIT_SECONDS}s; "
+                    f"the device is probably booting into Recovery "
+                    f"(normal for a stock recovery)")
+            return True, output
+
+        if state in ("ADB", "Recovery"):
+            ok, output = self._adb(serial, "reboot", "recovery")
+            if ok:
+                log(f"{serial}: recovery reboot command sent")
+            return ok, output
+
+        return False, (f"device {serial} is not usable right now "
+                       f"({MODE_LABEL.get(state, state)}); make sure it is connected "
+                       f"and that USB debugging has been authorised")
+
+    def _wait_for_adb(self, serial: str, timeout: int) -> Tuple[bool, str]:
+        """Bounded poll for a device to reappear over ADB.
+
+        Replaces the unbounded `adb wait-for-device` used previously.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            states = self.list_adb_devices()
+            if serial in states:
+                return True, f"{serial} / {states[serial]}"
+            # Some models expose a different serial in adb than in fastboot;
+            # in a single-device setup we can safely adopt the only candidate.
+            if len(states) == 1:
+                only = next(iter(states))
+                return True, f"{only} (serial changed)"
+            time.sleep(1.0)
+        return False, ""
+
+    def reboot_system(
+        self,
+        serial: str,
+        progress_cb: Optional[Callable[[int], None]] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Reboot into the system from fastboot."""
+        log = log_cb or self._noop
+        log(f"{serial}: rebooting into the system...")
+        return self._fastboot(serial, "reboot", timeout=CMD_TIMEOUT_SECONDS)
+
+    def flash_recovery(
+        self,
+        serial: str,
+        progress_cb: Optional[Callable[[int], None]] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Flash recovery.img and splash.img."""
+        log = log_cb or self._noop
+
+        recovery_path = os.path.join(self.download_dir, "recovery.img")
+        splash_path = os.path.join(self.download_dir, "splash.img")
+        missing = [p for p in (recovery_path, splash_path) if not os.path.exists(p)]
+        if missing:
+            return False, ("missing image file(s): "
+                           + ", ".join(os.path.basename(p) for p in missing))
+
+        state = self.get_device_state(serial)
+        if state != "Fastboot":
+            return False, (f"device is in {MODE_LABEL.get(state, state)}; flashing "
+                           f"requires Fastboot mode -- run 'Reboot to Bootloader' first")
+
+        if progress_cb:
+            progress_cb(5)
+        log(f"{serial}: flashing recovery.img...")
+        ok, out1 = self._run_stream(
+            [self.fastboot, "-s", serial, "flash", "recovery", recovery_path],
+            timeout=FLASH_TIMEOUT_SECONDS,
+        )
+        if not ok:
+            return False, f"flashing recovery.img failed: {out1.strip()[-800:]}"
+
+        if progress_cb:
+            progress_cb(50)
+        log(f"{serial}: flashing splash.img...")
+        ok2, out2 = self._run_stream(
+            [self.fastboot, "-s", serial, "flash", "splash", splash_path],
+            timeout=FLASH_TIMEOUT_SECONDS,
+        )
+        if not ok2:
+            return False, f"flashing splash.img failed: {out2.strip()[-800:]}"
+
+        if progress_cb:
+            progress_cb(100)
+        log(f"{serial}: images flashed")
+        return True, out1 + out2
 
     @staticmethod
     def _parse_sideload_percent(line: str) -> Optional[int]:
-        match = re.search(r"\(~?(\d+)%\)", line)
+        match = re.search(r"\(~?\s*(\d+)%\)", line)
+        if match:
+            return int(match.group(1))
+        match = re.search(r"(\d+)%", line)
         return int(match.group(1)) if match else None
-    
-    def get_adb_device_states(self) -> Dict[str, str]:
-        """Get connected ADB devices and their states."""
-        try:
-            result = subprocess.check_output(f"{self.adb} devices", shell=True).decode()
-            lines = result.strip().split("\n")[1:]
-            devices = {}
-            for l in lines:
-                if not l.strip() or l.startswith("*"):
-                    continue
-                parts = l.split()
-                if len(parts) >= 2 and parts[1].strip():
-                    devices[parts[0]] = parts[1].strip()
-            return devices
-        except Exception:
-            return {}
 
-    def get_adb_devices(self) -> List[str]:
-        """Get list of connected ADB devices."""
-        return list(self.get_adb_device_states().keys())
-
-    def get_fastboot_devices(self) -> List[str]:
-        """Get list of devices in fastboot mode."""
-        try:
-            result = subprocess.check_output(f"{self.fastboot} devices", shell=True, timeout=5).decode()
-            lines = result.strip().split("\n")
-            devices = [l.split()[0] for l in lines if l.strip() and ("fastboot" in l or l[0] not in [" ", "*"])]
-            return [d for d in devices if d]
-        except subprocess.TimeoutExpired:
-            return []
-        except Exception:
-            return []
-    
-    def get_device_name(self, device_serial: str) -> str:
-        """Get device model name via adb shell getprop."""
-        success, output = self.run_command(f'{self.adb} shell getprop ro.product.model', device_serial)
-        if success:
-            return output.strip()
-        return "Unknown"
-    
-    def get_device_state(self, device_serial: str) -> str:
-        """Determine device state: ADB, Fastboot, or Recovery."""
-        adb_states = self.get_adb_device_states()
-        fastboot_devices = self.get_fastboot_devices()
-        
-        if device_serial in fastboot_devices:
-            return "Fastboot"
-        elif device_serial in adb_states:
-            status = adb_states[device_serial].lower()
-            if status in ("unauthorized", "recovery"):
-                return "Recovery"
-            return "ADB"
-        return "Offline"
-    
-    def reboot_bootloader(self, device_serial: str) -> Tuple[bool, str]:
-        """Reboot device to bootloader."""
-        return self.run_command(f"{self.adb} reboot bootloader", device_serial)
-    
-    def reboot_recovery(self, device_serial: str) -> Tuple[bool, str]:
-        """Reboot device to recovery mode."""
-        return self.run_command(f"{self.adb} reboot recovery", device_serial)
-
-    def reboot_recovery(self, device_serial: str) -> Tuple[bool, str]:
-        """Reboot device to recovery mode."""
-
-        cmd1 = f'{self.fastboot} -s {device_serial} reboot recovery"'
-        success, output = self.run_command(cmd1)
-        if not success:
-            return False, f"Failed to reboot recovery: {output}"
-        
-        cmd2 = f'{self.adb} wait-for-device'
-        success, output = self.run_command(cmd2, device_serial)
-        if not success:
-            return False, f"Failed to reboot recovery: {output}"
-        
-        cmd3 = f'{self.adb} reboot recovery'
-        success, output = self.run_command(cmd3, device_serial)
-        return success, output
-
-
-
-    def reboot_system(self, device_serial: str) -> Tuple[bool, str]:
-        """Reboot device to system (fastboot)."""
-        return self.run_command(f"{self.fastboot} -s {device_serial} reboot", None) 
-    
-    def fastboot_reboot_system(self, device_serial: str) -> Tuple[bool, str]:
-        """Reboot device to system from fastboot mode."""
-        return self.run_command(f"{self.fastboot} -s {device_serial} reboot", None)
-    
-    def flash_recovery(
-        self,
-        device_serial: str,
-        progress_callback: Optional[Callable[[int], None]] = None,
-    ) -> Tuple[bool, str]:
-        """Flash recovery and splash images."""
-        recovery_path = os.path.join(self.download_dir, "recovery.img")
-        splash_path = os.path.join(self.download_dir, "splash.img")
-        
-        if not os.path.exists(recovery_path) or not os.path.exists(splash_path):
-            return False, "recovery.img or splash.img not found"
-
-        if progress_callback:
-            progress_callback(0)
-        
-        cmd1 = f'{self.fastboot} -s {device_serial} flash recovery "{recovery_path}"'
-        success, output = self.run_command_stream(cmd1)
-        if not success:
-            return False, f"Failed to flash recovery: {output}"
-
-        if progress_callback:
-            progress_callback(50)
-        
-        cmd2 = f'{self.fastboot} -s {device_serial} flash splash "{splash_path}"'
-        success, output2 = self.run_command_stream(cmd2)
-        if success and progress_callback:
-            progress_callback(100)
-        return success, output + output2
-    
     def sideload_software(
         self,
-        device_serial: str,
-        progress_callback: Optional[Callable[[int], None]] = None,
+        serial: str,
+        progress_cb: Optional[Callable[[int], None]] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
     ) -> Tuple[bool, str]:
         """Sideload software.zip."""
+        log = log_cb or self._noop
         software_path = os.path.join(self.download_dir, "software.zip")
-        
         if not os.path.exists(software_path):
-            return False, "software.zip not found"
+            return False, "missing file: software.zip"
 
-        if progress_callback:
-            progress_callback(0)
-        
-        cmd = f'{self.adb} -s {device_serial} sideload "{software_path}"'
-        return self.run_command_stream(
-            cmd,
-            progress_callback=progress_callback,
-            line_parser=self._parse_sideload_percent,
+        log(f"{serial}: sideloading software.zip "
+            f"(large file, do not unplug the cable)...")
+
+        def on_line(line: str) -> None:
+            if progress_cb is None:
+                return
+            percent = self._parse_sideload_percent(line)
+            if percent is not None:
+                progress_cb(percent)
+
+        ok, output = self._run_stream(
+            [self.adb, "-s", serial, "sideload", software_path],
+            timeout=SIDELOAD_TIMEOUT_SECONDS,
+            on_line=on_line,
         )
+        if ok and progress_cb:
+            progress_cb(100)
+        return ok, output
 
 
-# Device Detector Thread
+# --------------------------------------------------------------------------- #
+# Background threads
+# --------------------------------------------------------------------------- #
+
+class DeviceTaskWorker(QThread):
+    """Runs one device task off the GUI thread and reports back via signals.
+
+    Task signature: task(serial, progress_cb, log_cb) -> (success, output)
+    """
+
+    progress = pyqtSignal(str, int)           # serial, percent
+    message = pyqtSignal(str, str)            # serial, log text
+    finished_op = pyqtSignal(str, bool, str)  # serial, success, output
+
+    def __init__(self, serial: str, task: Callable, parent=None) -> None:
+        super().__init__(parent)
+        self.serial = serial
+        self._task = task
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            success, output = self._task(
+                self.serial,
+                lambda percent: self.progress.emit(self.serial, int(percent)),
+                lambda msg: self.message.emit(self.serial, str(msg)),
+            )
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the GUI
+            success, output = False, f"{type(exc).__name__}: {exc}"
+        self.finished_op.emit(self.serial, bool(success), output or "")
+
+
+class DownloadWorker(QThread):
+    """Downloads the flash files in the background.
+
+    Writes to a `.part` file first and then swaps it in atomically, so an
+    interrupted download can never leave a truncated image behind.
+    """
+
+    message = pyqtSignal(str, str)   # text, level
+    progress = pyqtSignal(int)       # overall percent
+    finished_all = pyqtSignal(bool)  # all downloads succeeded
+
+    def __init__(self, files: Dict[str, str], download_dir: str, parent=None) -> None:
+        super().__init__(parent)
+        self._files = files
+        self._download_dir = download_dir
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            import requests
+        except ImportError:
+            self.message.emit("The 'requests' package is not installed. "
+                              "Run: pip install requests", "error")
+            self.finished_all.emit(False)
+            return
+
+        names = list(self._files.items())
+        all_ok = True
+        for index, (filename, url) in enumerate(names):
+            if self._cancel.is_set():
+                self.message.emit("Download cancelled", "notice")
+                self.finished_all.emit(False)
+                return
+
+            target = os.path.join(self._download_dir, filename)
+            temp = target + ".part"
+            self.message.emit(f"Downloading {filename}...", "progress")
+            try:
+                with requests.get(url, stream=True, timeout=(10, 60)) as response:
+                    response.raise_for_status()
+                    total = int(response.headers.get("content-length", 0) or 0)
+                    done = 0
+                    last_percent = -1
+                    with open(temp, "wb") as fh:
+                        for chunk in response.iter_content(chunk_size=256 * 1024):
+                            if self._cancel.is_set():
+                                raise RuntimeError("cancelled by user")
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            done += len(chunk)
+                            if total > 0:
+                                percent = done * 100 // total
+                                # Report every 10% to avoid signal/log churn.
+                                if percent >= last_percent + 10 or percent == 100:
+                                    last_percent = percent
+                                    self.progress.emit(
+                                        int((index + percent / 100.0) / len(names) * 100)
+                                    )
+                                    self.message.emit(
+                                        f"  {filename}: {percent}% "
+                                        f"({human_size(done)} / {human_size(total)})",
+                                        "progress",
+                                    )
+
+                os.replace(temp, target)  # atomic swap, no half-written file
+                self.message.emit(
+                    f"{filename} downloaded ({human_size(os.path.getsize(target))})",
+                    "success",
+                )
+            except Exception as exc:  # noqa: BLE001
+                all_ok = False
+                self.message.emit(f"{filename} download failed: {exc}", "error")
+                if os.path.exists(temp):
+                    try:
+                        os.remove(temp)
+                    except OSError:
+                        pass
+
+        self.progress.emit(100)
+        self.finished_all.emit(all_ok)
+
+
 class DeviceDetectorThread(QThread):
-    """Background thread for device detection."""
-    
-    devices_changed = pyqtSignal(dict)  # Emits {serial: (name, state)}
-    
-    def __init__(self, device_manager: DeviceManager):
-        super().__init__()
+    """Polls ADB / Fastboot in the background and only reports real changes."""
+
+    devices_changed = pyqtSignal(dict)  # {serial: (model, mode)}
+
+    def __init__(
+        self,
+        device_manager: DeviceManager,
+        busy_check: Optional[Callable[[str], bool]] = None,
+        interval: float = SCAN_INTERVAL_SECONDS,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
         self.device_manager = device_manager
-        self.running = True
-        self.detected_devices = {}
-    
-    def run(self):
-        """Continuously scan for devices."""
-        while self.running:
-            current_devices = {}
-            
-            # Scan ADB devices
-            for serial in self.device_manager.get_adb_devices():
-                name = self.device_manager.get_device_name(serial)
-                state = "ADB"
-                current_devices[serial] = (name, state)
-            
-            # Scan Fastboot devices
-            for serial in self.device_manager.get_fastboot_devices():
-                if serial not in current_devices:
-                    current_devices[serial] = ("Unknown", "Fastboot")
-            
-            # Emit if changes detected
-            if current_devices != self.detected_devices:
-                self.detected_devices = current_devices
-                self.devices_changed.emit(current_devices)
-            
-            time.sleep(2)  # Scan every 2 seconds
-    
-    def stop(self):
-        """Stop the detector thread."""
-        self.running = False
-        self.wait()
+        self._busy_check = busy_check or (lambda _serial: False)
+        self._interval = interval
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        # Start at None so the very first scan always publishes a snapshot
+        # (including the "no devices" case).
+        self._last_snapshot: Optional[Dict[str, Tuple[str, str]]] = None
+
+    def request_scan(self) -> None:
+        """Ask for an immediate scan (used by the Refresh Devices button)."""
+        self._wake_event.set()
+
+    def stop(self, timeout_ms: int = 5000) -> None:
+        """Stop the thread and make sure it really exits.
+
+        If it does not exit in time (e.g. it is blocked in a read-only call),
+        terminate it: this only runs on the application exit path, where a hard
+        stop is preferable to "QThread: Destroyed while thread is still
+        running" aborting the process.
+        """
+        self._stop_event.set()
+        self._wake_event.set()
+        if not self.wait(timeout_ms):
+            self.terminate()
+            self.wait(1000)
+
+    def run(self) -> None:  # noqa: D102
+        while not self._stop_event.is_set():
+            try:
+                snapshot = self._scan_once()
+            except Exception:  # noqa: BLE001 - polling must never die
+                snapshot = dict(self._last_snapshot or {})
+
+            if snapshot != self._last_snapshot:
+                self._last_snapshot = snapshot
+                self.devices_changed.emit(snapshot)
+
+            self._wake_event.wait(self._interval)
+            self._wake_event.clear()
+
+    def _scan_once(self) -> Dict[str, Tuple[str, str]]:
+        """Run one scan cycle.
+
+        The model name is looked up once per device instead of on every cycle,
+        and devices that are busy flashing are skipped so that polling never
+        competes with an operation for the adb/fastboot channel.
+        """
+        dm = self.device_manager
+        snapshot: Dict[str, Tuple[str, str]] = {}
+
+        for serial, status in dm.list_adb_devices().items():
+            mode = dm.resolve_mode(status)
+            # getprop is only meaningful in ADB / Recovery. In sideload or
+            # unauthorised states it always fails, so skip it rather than
+            # spawning a doomed subprocess on every scan.
+            if mode in ("ADB", "Recovery"):
+                model = dm.get_device_name(serial) or "reading..."
+            else:
+                model = "-"
+            snapshot[serial] = (model, mode)
+
+        for serial in dm.list_fastboot_devices():
+            if serial in snapshot:
+                continue
+            model = None
+            if not self._busy_check(serial):
+                model = dm.get_fastboot_product(serial)
+            snapshot[serial] = (model or "reading...", "Fastboot")
+
+        return snapshot
 
 
-class FlashRecoveryWorker(QThread):
-    """Background thread for flashing recovery on one device."""
+# --------------------------------------------------------------------------- #
+# Main window
+# --------------------------------------------------------------------------- #
 
-    progress = pyqtSignal(str, int)
-    finished_op = pyqtSignal(str, bool, str)
-
-    def __init__(self, device_manager: DeviceManager, serial: str):
-        super().__init__()
-        self.device_manager = device_manager
-        self.serial = serial
-
-    def run(self):
-        def on_progress(percent: int):
-            self.progress.emit(self.serial, percent)
-
-        success, output = self.device_manager.flash_recovery(
-            self.serial, progress_callback=on_progress
-        )
-        self.finished_op.emit(self.serial, success, output)
-
-
-class SideloadWorker(QThread):
-    """Background thread for sideloading software on one device."""
-
-    progress = pyqtSignal(str, int)
-    finished_op = pyqtSignal(str, bool, str)
-
-    def __init__(self, device_manager: DeviceManager, serial: str):
-        super().__init__()
-        self.device_manager = device_manager
-        self.serial = serial
-
-    def run(self):
-        def on_progress(percent: int):
-            self.progress.emit(self.serial, percent)
-
-        success, output = self.device_manager.sideload_software(
-            self.serial, progress_callback=on_progress
-        )
-        self.finished_op.emit(self.serial, success, output)
-
-
-# Main GUI Application
 class ROMInstallerGUI(QMainWindow):
-    """Main GUI window for multi-device ROM installer."""
-    
-    # Class-level signal definition
-    log_signal = pyqtSignal(str)
-    
-    def __init__(self):
+    """Main window of the multi-device ROM installer."""
+
+    def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Custom ROM Multi-Device Installer")
-        self.setGeometry(100, 100, 1200, 800)
-        
+        self.setGeometry(100, 100, 1240, 820)
+
         self.device_manager = DeviceManager()
-        self.selected_devices = set()
-        self.device_progress = {}  # Track progress per device
-        self._operation_workers: List[QThread] = []
+        self.selected_devices: set[str] = set()
+        self.device_progress: Dict[str, QProgressBar] = {}
+        self._busy_devices: set[str] = set()
+        self._workers: Dict[str, DeviceTaskWorker] = {}
+        self._worker_pool: List[QThread] = []
         self._progress_log_last: Dict[str, int] = {}
-        
-        # Connect logging signal
-        self.log_signal.connect(self.append_log)
-        
+        self._download_worker: Optional[DownloadWorker] = None
+
         self.setup_ui()
         self.start_device_detector()
-    
-    def setup_ui(self):
-        """Set up the user interface."""
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        
-        main_layout = QHBoxLayout()
-        
-        # Left panel: Device list
+        self.log("Application started, scanning for devices...", "info")
+        self.log("[IMPORTANT] Enable 'USB debugging' on the phone and tap "
+                 "'Allow' on the authorisation prompt.", "notice")
+
+    # ---------------- UI construction ---------------- #
+
+    def setup_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+
+        button_style = (
+            "QPushButton { padding: 8px; font-size: 12px; min-height: 32px; "
+            "text-align: left; }"
+        )
+
+        # ---- left: device list ---- #
+        self.device_table = QTableWidget(0, 5)
+        self.device_table.setHorizontalHeaderLabels(
+            ["Select", "Serial", "Model", "State", "Progress"]
+        )
+        header = self.device_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.device_table.verticalHeader().setVisible(False)
+        self.device_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.device_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+
         left_layout = QVBoxLayout()
         left_label = QLabel("Connected Devices")
-        left_label.setStyleSheet("font-weight: bold; font-size: 12px;")
+        left_label.setStyleSheet("font-weight: bold; font-size: 13px;")
         left_layout.addWidget(left_label)
-        
-        self.device_table = QTableWidget()
-        self.device_table.setColumnCount(4)
-        self.device_table.setHorizontalHeaderLabels(["Select", "Serial", "State", "Progress"])
-        self.device_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.device_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.device_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.device_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.device_table.setMaximumWidth(600)
-        
-        left_layout.addWidget(self.device_table)
-        
-        # Right panel: Action buttons
-        right_layout = QVBoxLayout()
-        right_label = QLabel("Actions for Selected Devices")
-        right_label.setStyleSheet("font-weight: bold; font-size: 12px;")
-        right_layout.addWidget(right_label)
-        
-        # Action buttons
-        button_style = "padding: 8px; font-size: 11px; min-height: 30px; max-width: 220px;"
-        
-        self.btn_reboot_bootloader = QPushButton("🔄 Reboot to Bootloader")
-        self.btn_reboot_bootloader.setStyleSheet(button_style)
-        self.btn_reboot_bootloader.clicked.connect(self.on_reboot_bootloader)
-        self.btn_reboot_bootloader.setMaximumWidth(220)
-        right_layout.addWidget(self.btn_reboot_bootloader)
-        
-        self.btn_flash_recovery = QPushButton("⚡ Flash Recovery")
-        self.btn_flash_recovery.setStyleSheet(button_style)
-        self.btn_flash_recovery.clicked.connect(self.on_flash_recovery)
-        right_layout.addWidget(self.btn_flash_recovery)
-        
-        self.btn_reboot_recovery = QPushButton("↩️ Reboot to Recovery")
-        self.btn_reboot_recovery.setStyleSheet(button_style)
-        self.btn_reboot_recovery.clicked.connect(self.on_reboot_recovery)
-        right_layout.addWidget(self.btn_reboot_recovery)
-        
-        self.btn_sideload = QPushButton("📦 Sideload Software")
-        self.btn_sideload.setStyleSheet(button_style)
-        self.btn_sideload.clicked.connect(self.on_sideload)
-        right_layout.addWidget(self.btn_sideload)
-        
-        #self.btn_reboot_system = QPushButton("🔌 Reboot to System")
-        #self.btn_reboot_system.setStyleSheet(button_style)
-        #self.btn_reboot_system.clicked.connect(self.on_reboot_system)
-        #right_layout.addWidget(self.btn_reboot_system)
-        
-        #self.btn_manual_install = QPushButton("🛠️ Manual Install Script")
-        #self.btn_manual_install.setStyleSheet(button_style)
-        #self.btn_manual_install.clicked.connect(self.on_manual_install)
-        #right_layout.addWidget(self.btn_manual_install)
-        
-        right_layout.addSpacing(20)
-        
-        self.btn_refresh = QPushButton("🔍 Refresh Devices")
-        self.btn_refresh.setStyleSheet(button_style)
-        self.btn_refresh.clicked.connect(self.on_refresh_devices)
-        right_layout.addWidget(self.btn_refresh)
-        
-        #self.btn_clear_downloads = QPushButton("🗑️ Clear Downloads")
-        #self.btn_clear_downloads.setStyleSheet(button_style)
-        #self.btn_clear_downloads.clicked.connect(self.on_clear_downloads)
-        #right_layout.addWidget(self.btn_clear_downloads)
-        
-        self.btn_update_files = QPushButton("📥 Update Files")
-        self.btn_update_files.setStyleSheet(button_style)
-        self.btn_update_files.clicked.connect(self.on_update_files)
-        self.btn_update_files.setMaximumWidth(220)
-        right_layout.addWidget(self.btn_update_files)
-        
-        right_layout.addStretch()
-         
-        # Bottom: Log viewer
-        log_label = QLabel("Status Log")
-        log_label.setStyleSheet("font-weight: bold; font-size: 12px;")
-        
-        self.log_text = QTextEdit()
-        self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(200)
-        
-        # Main layout assembly
+        left_layout.addWidget(self.device_table, 1)
+
         left_panel = QWidget()
         left_panel.setLayout(left_layout)
-        
+
+        # ---- right: action buttons ---- #
+        right_layout = QVBoxLayout()
+        right_layout.setSpacing(8)
+
+        group_device = QGroupBox("Device Actions")
+        group_device_layout = QVBoxLayout()
+        group_device_layout.setSpacing(6)
+
+        self.btn_reboot_bootloader = self._make_button(
+            "🔄 Reboot to Bootloader", button_style, self.on_reboot_bootloader
+        )
+        self.btn_flash_recovery = self._make_button(
+            "⚡ Flash Recovery", button_style, self.on_flash_recovery
+        )
+        self.btn_reboot_recovery = self._make_button(
+            "↩️ Reboot to Recovery", button_style, self.on_reboot_recovery
+        )
+        self.btn_sideload = self._make_button(
+            "📦 Sideload Software", button_style, self.on_sideload
+        )
+
+        for btn in (
+            self.btn_reboot_bootloader,
+            self.btn_flash_recovery,
+            self.btn_reboot_recovery,
+            self.btn_sideload,
+        ):
+            group_device_layout.addWidget(btn)
+        group_device.setLayout(group_device_layout)
+
+        group_file = QGroupBox("Files & Refresh")
+        group_file_layout = QVBoxLayout()
+        group_file_layout.setSpacing(6)
+
+        self.btn_refresh = self._make_button(
+            "🔍 Refresh Devices", button_style, self.on_refresh_devices
+        )
+        self.btn_update_files = self._make_button(
+            "📥 Update Files", button_style, self.on_update_files
+        )
+        group_file_layout.addWidget(self.btn_refresh)
+        group_file_layout.addWidget(self.btn_update_files)
+        group_file.setLayout(group_file_layout)
+
+        right_layout.addWidget(group_device)
+        right_layout.addWidget(group_file)
+        right_layout.addStretch(1)
+
         right_panel = QWidget()
         right_panel.setLayout(right_layout)
-        right_panel.setMaximumWidth(240)
-        
-        main_layout.addWidget(left_panel)
-        main_layout.addWidget(right_panel)
-        
-        # Add bottom log to main layout
+        right_panel.setMaximumWidth(260)
+
+        top_layout = QHBoxLayout()
+        top_layout.addWidget(left_panel, 1)
+        top_layout.addWidget(right_panel, 0)
+
+        # ---- bottom: status log ---- #
+        log_header = QHBoxLayout()
+        log_label = QLabel("Status Log")
+        log_label.setStyleSheet("font-weight: bold; font-size: 13px;")
+        self.global_progress = QProgressBar()
+        self.global_progress.setMaximumWidth(260)
+        self.global_progress.setVisible(False)
+        log_header.addWidget(log_label)
+        log_header.addStretch(1)
+        log_header.addWidget(self.global_progress)
+
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setMaximumHeight(220)
+        self.log_text.setFont(QFont("Consolas", 9))
+        # Cap the paragraph count: a long session can no longer slow down
+        # rendering through an ever-growing document.
+        self.log_text.document().setMaximumBlockCount(MAX_LOG_BLOCKS)
+
         bottom_layout = QVBoxLayout()
-        bottom_layout.addWidget(log_label)
+        bottom_layout.addLayout(log_header)
         bottom_layout.addWidget(self.log_text)
-        
-        full_layout = QVBoxLayout(central_widget)
-        full_layout.addLayout(main_layout, 1)
+
+        full_layout = QVBoxLayout(central)
+        full_layout.addLayout(top_layout, 1)
         full_layout.addLayout(bottom_layout, 0)
-    
-    def start_device_detector(self):
-        """Start the background device detector thread."""
-        self.detector_thread = DeviceDetectorThread(self.device_manager)
-        self.detector_thread.devices_changed.connect(self.update_device_table)
-        self.detector_thread.start()
-    
-    def update_device_table(self, devices: Dict[str, Tuple[str, str]]):
-        """Update device table with current devices."""
-        current_serials = set(devices.keys())
-        table_serials = set()
-        
-        # Collect existing serials
-        for row in range(self.device_table.rowCount()):
-            item = self.device_table.item(row, 1)
-            if item:
-                table_serials.add(item.text())
-        
-        # Remove rows for disconnected devices
-        for row in range(self.device_table.rowCount() - 1, -1, -1):
-            item = self.device_table.item(row, 1)
-            if item:
-                serial = item.text()
-                if serial not in current_serials:
-                    self.device_table.removeRow(row)
-                    if serial in self.selected_devices:
-                        self.selected_devices.discard(serial)
-                    self.device_progress.pop(serial, None)
-                    self._progress_log_last.pop(serial, None)
-        
-        # Add or update rows for current devices
-        for serial, (_, state) in devices.items():
-            found = False
-            for row in range(self.device_table.rowCount()):
-                item = self.device_table.item(row, 1)
-                if item and item.text() == serial:
-                    found = True
-                    self.device_table.item(row, 2).setText(state)
-                    break
-            
-            if not found:
-                row = self.device_table.rowCount()
-                self.device_table.insertRow(row)
-                
-                # Checkbox
-                checkbox = QCheckBox()
-                checkbox.stateChanged.connect(lambda state, s=serial: self.on_device_selected(s, state))
-                self.device_table.setCellWidget(row, 0, checkbox)
-                
-                # Serial
-                serial_item = QTableWidgetItem(serial)
-                serial_item.setFlags(serial_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.device_table.setItem(row, 1, serial_item)
-                
-                # State
-                state_item = QTableWidgetItem(state)
-                state_item.setFlags(state_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.device_table.setItem(row, 2, state_item)
-                
-                # Progress bar
-                progress_bar = QProgressBar()
-                progress_bar.setValue(0)
-                self.device_table.setCellWidget(row, 3, progress_bar)
-                self.device_progress[serial] = progress_bar
-    
-    def on_device_selected(self, serial: str, state: int):
-        """Handle device selection."""
-        if state == Qt.CheckState.Checked.value:
-            self.selected_devices.add(serial)
-            self.log(f"✓ Selected device: {serial}")
-        else:
-            self.selected_devices.discard(serial)
-            self.log(f"✗ Deselected device: {serial}")
 
-    def set_device_progress(self, serial: str, percent: int, log_label: str = ""):
-        """Update per-device progress bar and optionally log percent changes."""
-        bar = self.device_progress.get(serial)
-        if bar:
-            bar.setValue(min(100, max(0, percent)))
-        if log_label:
-            last = self._progress_log_last.get(serial, -1)
-            if percent != last:
-                self._progress_log_last[serial] = percent
-                self.log(f"  {serial} ({log_label}): {percent}%")
+        self.statusBar().showMessage("Ready")
+        self._refresh_status_bar()
 
-    def _track_worker(self, worker: QThread):
-        self._operation_workers.append(worker)
-        worker.finished.connect(lambda: self._operation_workers.remove(worker) if worker in self._operation_workers else None)
+    @staticmethod
+    def _make_button(text: str, style: str, slot: Callable) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setStyleSheet(style)
+        btn.clicked.connect(slot)
+        return btn
 
-    def on_update_files(self):
-        """Download update files."""
-        import requests
-        
-        files_to_download = {
-            "splash.img": "https://updates.simplephone.nl/builds/parts/splash.img",
-            "recovery.img": "https://updates.simplephone.nl/builds/parts/recovery.img",
-            "software.zip": "https://updates.simplephone.nl/builds/parts/software.zip",
-        }
-        
-        for filename, url in files_to_download.items():
-            self.log(f"⏳ Downloading {filename}...")
-            try:
-                response = requests.get(url, stream=True)
-                response.raise_for_status()
-                
-                total_size = int(response.headers.get('content-length', 0))
-                downloaded = 0
-                last_percent = -1
-                filepath = os.path.join("downloads", filename)
-                
-                with open(filepath, "wb") as f:
-                    for chunk in response.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if total_size > 0:
-                                percent = (downloaded * 100) // total_size
-                                if percent != last_percent:
-                                    last_percent = percent
-                                    self.log(f"  {filename}: {percent}%")
-                                    QApplication.processEvents()
-                self.log(f"✓ Downloaded {filename}")
-            except Exception as e:
-                self.log(f"✗ Failed to download {filename}: {e}")
+    # ---------------- logging ---------------- #
 
-    def on_reboot_bootloader(self):
-        """Reboot selected devices to bootloader."""
-        if not self.selected_devices:
-            QMessageBox.warning(self, "No Device", "Please select at least one device")
-            return
-        
-        for serial in self.selected_devices:
-            adb_states = self.device_manager.get_adb_device_states()
-            if serial not in adb_states:
-                self.log(f"✗ Device {serial} is not connected (offline)")
-                continue
-            self.log(f"⏳ Rebooting {serial} to bootloader...")
-            success, output = self.device_manager.reboot_bootloader(serial)
-            if success:
-                self.log(f"✓ {serial} rebooting to bootloader")
-            else:
-                self.log(f"✗ Failed to reboot {serial}: {output}")
-
-    def on_flash_recovery(self):
-        """Flash recovery on selected devices."""
-        if not self.selected_devices:
-            QMessageBox.warning(self, "No Device", "Please select at least one device")
-            return
-        
-        for serial in self.selected_devices:
-            self._progress_log_last[serial] = -1
-            self.set_device_progress(serial, 0)
-            self.log(f"⏳ Flashing recovery on {serial}...")
-            worker = FlashRecoveryWorker(self.device_manager, serial)
-            worker.progress.connect(
-                lambda percent, s=serial: self.set_device_progress(s, percent, "flash")
-            )
-            worker.finished_op.connect(self._on_flash_recovery_finished)
-            self._track_worker(worker)
-            worker.start()
-
-    def _on_flash_recovery_finished(self, serial: str, success: bool, output: str):
-        if success:
-            self.set_device_progress(serial, 100)
-            self.log(f"✓ {serial} recovery flashed successfully")
-        else:
-            self.set_device_progress(serial, 0)
-            self.log(f"✗ Failed to flash {serial}: {output}")
-
-    def on_reboot_recovery(self):
-        """Reboot selected devices to recovery."""
-        if not self.selected_devices:
-            QMessageBox.warning(self, "No Device", "Please select at least one device")
-            return
-        
-        for serial in self.selected_devices:
-            self.log(f"⏳ Rebooting {serial} to recovery...")
-            success, output = self.device_manager.reboot_recovery(serial)
-            if success:
-                self.log(f"✓ {serial} rebooting to recovery")
-            else:
-                self.log(f"✗ Failed to reboot {serial}: {output}")
-
-    def on_sideload(self):
-        """Sideload software on selected devices."""
-        if not self.selected_devices:
-            QMessageBox.warning(self, "No Device", "Please select at least one device")
-            return
-        QMessageBox.warning(self, "Please confirm", "I have factory reset the device and I have selected 'Apply from ADB' on each device")
-        adb_states = self.device_manager.get_adb_device_states()
-        for serial in self.selected_devices:
-            if serial not in adb_states:
-                self.log(f"✗ Device {serial} is not connected (offline)")
-                continue
-            self._progress_log_last[serial] = -1
-            self.set_device_progress(serial, 0)
-            self.log(f"⏳ Sideloading software to {serial}...")
-            worker = SideloadWorker(self.device_manager, serial)
-            worker.progress.connect(
-                lambda percent, s=serial: self.set_device_progress(s, percent, "sideload")
-            )
-            worker.finished_op.connect(self._on_sideload_finished)
-            self._track_worker(worker)
-            worker.start()
-
-    def _on_sideload_finished(self, serial: str, success: bool, output: str):
-        if success:
-            self.set_device_progress(serial, 100)
-            self.log(f"✓ {serial} sideload completed")
-        else:
-            self.set_device_progress(serial, 0)
-            self.log(f"✗ Failed to sideload to {serial}: {output}")
-
-    def on_reboot_system(self):
-        """Reboot selected devices to system (fastboot)."""
-        if not self.selected_devices:
-            QMessageBox.warning(self, "No Device", "Please select at least one device")
-            return
-        
-        for serial in self.selected_devices:
-            self.log(f"⏳ Rebooting {serial} to system...")
-            success, output = self.device_manager.fastboot_reboot_system(serial)
-            if success:
-                self.log(f"✓ {serial} rebooting to system")
-            else:
-                self.log(f"✗ Failed to reboot {serial}: {output}")
-
-    def on_manual_install(self):
-        """Run manual install script on selected devices."""
-        if not self.selected_devices:
-            QMessageBox.warning(self, "No Device", "Please select at least one device")
-            return
-        
-        self.log("⏳ Manual install not yet implemented - customize this function")
-        QMessageBox.information(self, "Manual Install", "Customize on_manual_install() to add your installation logic")
-
-    def on_refresh_devices(self):
-        """Force refresh device list."""
-        self.log("🔍 Refreshing device list...")
-
-    def on_clear_downloads(self):
-        """Clear downloaded files."""
-        self.log("🗑️ Clearing downloads...")
-        import shutil
-        try:
-            if os.path.exists("downloads"):
-                for file in os.listdir("downloads"):
-                    file_path = os.path.join("downloads", file)
-                    if os.path.isfile(file_path):
-                        os.remove(file_path)
-                        self.log(f"Deleted: {file}")
-            self.log("✓ Downloads cleared")
-        except Exception as e:
-            self.log(f"✗ Error clearing downloads: {e}")
-
-    def log(self, message: str):
-        """Add message to log."""
-        self.log_text.append(message)
-        # Auto-scroll to bottom
+    def log(self, message: str, level: str = "info") -> None:
+        """Append one colour-coded message to the log panel."""
+        color = LOG_COLORS.get(level, LOG_COLORS["info"])
+        weight = "bold" if level in LOG_BOLD_LEVELS else "normal"
+        safe = html.escape(str(message)).replace("\n", "<br>")
+        stamp = time.strftime("%H:%M:%S")
+        self.log_text.append(
+            f'<span style="color:#9E9E9E;">[{stamp}]</span> '
+            f'<span style="color:{color}; font-weight:{weight};">{safe}</span>'
+        )
         scrollbar = self.log_text.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
-    def append_log(self, message: str):
-        """Append to log (signal handler)."""
-        self.log(message)
+    def _append_from_worker(self, _serial: str, message: str) -> None:
+        self.log(message, "info")
 
-    def closeEvent(self, event):
-        """Handle window close event."""
+    # ---------------- device polling ---------------- #
+
+    def start_device_detector(self) -> None:
+        self.detector_thread = DeviceDetectorThread(
+            self.device_manager,
+            busy_check=lambda serial: serial in self._busy_devices,
+        )
+        self.detector_thread.devices_changed.connect(self.update_device_table)
+        self.detector_thread.start()
+
+    def update_device_table(self, devices: Dict[str, Tuple[str, str]]) -> None:
+        """Refresh the table incrementally (O(n)).
+
+        Replaces the previous nested traversal, which rebuilt row lookups on
+        every scan and grew quadratically with the device count.
+        """
+        current_serials = set(devices)
+
+        # 1) drop rows for devices that went away (reverse order: index safe)
+        for row in range(self.device_table.rowCount() - 1, -1, -1):
+            item = self.device_table.item(row, 1)
+            if item is None:
+                self.device_table.removeRow(row)
+                continue
+            serial = item.text()
+            if serial not in current_serials:
+                self.device_table.removeRow(row)
+                self.selected_devices.discard(serial)
+                self.device_progress.pop(serial, None)
+                self._progress_log_last.pop(serial, None)
+                self.log(f"Device disconnected: {serial}", "notice")
+
+        # 2) build a serial -> row index
+        row_of_serial: Dict[str, int] = {}
+        for row in range(self.device_table.rowCount()):
+            item = self.device_table.item(row, 1)
+            if item is not None:
+                row_of_serial[item.text()] = row
+
+        # 3) update in place, or append new rows
+        for serial, (model, mode) in devices.items():
+            row = row_of_serial.get(serial)
+            if row is None:
+                row = self.device_table.rowCount()
+                self.device_table.insertRow(row)
+                row_of_serial[serial] = row
+                self._create_row(row, serial)
+            self._update_row(row, model, mode)
+
+        self._refresh_status_bar()
+
+    def _create_row(self, row: int, serial: str) -> None:
+        checkbox = QCheckBox()
+        checkbox.stateChanged.connect(
+            lambda state, s=serial: self.on_device_selected(s, state)
+        )
+        self.device_table.setCellWidget(row, 0, checkbox)
+
+        serial_item = QTableWidgetItem(serial)
+        serial_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        self.device_table.setItem(row, 1, serial_item)
+
+        model_item = QTableWidgetItem("reading...")
+        self.device_table.setItem(row, 2, model_item)
+
+        state_item = QTableWidgetItem("-")
+        self.device_table.setItem(row, 3, state_item)
+
+        progress_bar = QProgressBar()
+        progress_bar.setValue(0)
+        progress_bar.setTextVisible(True)
+        self.device_table.setCellWidget(row, 4, progress_bar)
+        self.device_progress[serial] = progress_bar
+
+    def _update_row(self, row: int, model: str, mode: str) -> None:
+        model_item = self.device_table.item(row, 2)
+        if model_item is not None and model_item.text() != model:
+            model_item.setText(model)
+
+        state_item = self.device_table.item(row, 3)
+        if state_item is not None and state_item.text() != mode:
+            state_item.setText(mode)
+            state_item.setForeground(QColor(MODE_COLORS.get(mode, "#3A3A3A")))
+
+    def _refresh_status_bar(self) -> None:
+        total = self.device_table.rowCount()
+        selected = len(self.selected_devices)
+        busy = len(self._busy_devices)
+        text = f"Connected: {total}   |   Selected: {selected}"
+        if busy:
+            text += f"   |   Running: {busy}"
+        self.statusBar().showMessage(text)
+
+    def on_device_selected(self, serial: str, state: int) -> None:
+        if state == Qt.CheckState.Checked.value:
+            self.selected_devices.add(serial)
+            self.log(f"Selected device: {serial}", "info")
+        else:
+            self.selected_devices.discard(serial)
+            self.log(f"Deselected device: {serial}", "info")
+        self._refresh_status_bar()
+
+    # ---------------- progress ---------------- #
+
+    def set_device_progress(self, serial: str, percent: int) -> None:
+        bar = self.device_progress.get(serial)
+        if bar is None:
+            return
+        try:
+            bar.setValue(max(0, min(100, int(percent))))
+        except RuntimeError:  # widget was destroyed together with its row
+            self.device_progress.pop(serial, None)
+
+    def _on_progress(self, serial: str, percent: int) -> None:
+        self.set_device_progress(serial, percent)
+        last = self._progress_log_last.get(serial, -1)
+        if percent == 100 or percent - last >= 10:
+            self._progress_log_last[serial] = percent
+            self.log(f"  {serial}: {percent}%", "progress")
+
+    # ---------------- background task dispatch ---------------- #
+
+    def _require_selection(self) -> bool:
+        if not self.selected_devices:
+            QMessageBox.warning(self, "No Device",
+                                "Please select at least one device first.")
+            return False
+        return True
+
+    def _start_device_task(self, serial: str, task: Callable,
+                           kind: str, label: str) -> None:
+        """Hand one device operation to a background thread and return at once."""
+        if serial in self._busy_devices:
+            self.log(f"{serial}: another operation is already running, skipped",
+                     "notice")
+            return
+
+        self._busy_devices.add(serial)
+        self._progress_log_last[serial] = -1
+        self.set_device_progress(serial, 0)
+        self.log(f"{serial}: {label} started...", "progress")
+
+        worker = DeviceTaskWorker(serial, task, parent=self)
+        worker.progress.connect(self._on_progress)
+        worker.message.connect(self._append_from_worker)
+        worker.finished_op.connect(
+            lambda s, ok, out, k=kind, lb=label: self._on_task_finished(s, ok, out, k, lb)
+        )
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+
+        self._workers[serial] = worker
+        self._worker_pool.append(worker)
+        worker.start()
+        self._refresh_status_bar()
+
+    def _release_worker(self, worker: QThread) -> None:
+        if worker in self._worker_pool:
+            self._worker_pool.remove(worker)
+        worker.deleteLater()
+
+    def _on_task_finished(self, serial: str, success: bool, output: str,
+                          kind: str, label: str) -> None:
+        self._busy_devices.discard(serial)
+        self._workers.pop(serial, None)
+
+        if success:
+            if kind in ("flash", "sideload"):
+                self.set_device_progress(serial, 100)
+            self.log(f"{serial}: {label} finished", "success")
+        else:
+            self.set_device_progress(serial, 0)
+            detail = (output or "").strip()
+            if len(detail) > 600:
+                detail = detail[:600] + "... (output truncated)"
+            self.log(f"{serial}: {label} failed -- {detail or 'no output'}", "error")
+
+        if kind == "sideload" and success:
+            self.log("[IMPORTANT] Now select 'Reboot System Now' on the phone's "
+                     "Recovery screen to finish.", "notice")
+        self._refresh_status_bar()
+
+    # ---------------- button slots ---------------- #
+
+    def on_reboot_bootloader(self) -> None:
+        if not self._require_selection():
+            return
+        for serial in sorted(self.selected_devices):
+            self._start_device_task(
+                serial, self.device_manager.reboot_bootloader,
+                "reboot", "Reboot to Bootloader",
+            )
+
+    def on_flash_recovery(self) -> None:
+        if not self._require_selection():
+            return
+        self.log("[IMPORTANT] Flashing requires the device to be in Fastboot "
+                 "mode; run 'Reboot to Bootloader' first.", "notice")
+        for serial in sorted(self.selected_devices):
+            self._start_device_task(
+                serial, self.device_manager.flash_recovery,
+                "flash", "Flash Recovery",
+            )
+
+    def on_reboot_recovery(self) -> None:
+        if not self._require_selection():
+            return
+        for serial in sorted(self.selected_devices):
+            self._start_device_task(
+                serial, self.device_manager.reboot_recovery,
+                "reboot", "Reboot to Recovery",
+            )
+
+    def on_sideload(self) -> None:
+        if not self._require_selection():
+            return
+        answer = QMessageBox.question(
+            self,
+            "Confirm",
+            "Please confirm the following is already done:\n\n"
+            "1. The device is in Recovery mode;\n"
+            "2. Factory Reset has been performed;\n"
+            "3. 'Apply Update' -> 'Apply from ADB' has been selected.\n\n"
+            "Continue with the sideload?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.log("Sideload cancelled", "info")
+            return
+
+        for serial in sorted(self.selected_devices):
+            self._start_device_task(
+                serial, self.device_manager.sideload_software,
+                "sideload", "Sideload Software",
+            )
+
+    def on_refresh_devices(self) -> None:
+        self.log("Refreshing device list...", "progress")
+        self.detector_thread.request_scan()
+
+    def on_update_files(self) -> None:
+        if self._download_worker is not None and self._download_worker.isRunning():
+            QMessageBox.warning(self, "Download in progress",
+                                "The flash files are still downloading.")
+            return
+
+        start = QMessageBox.question(
+            self,
+            "Update Files",
+            "splash.img, recovery.img and software.zip will be downloaded from "
+            "updates.simplephone.nl and will overwrite the files of the same "
+            "name in the downloads folder.\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if start != QMessageBox.StandardButton.Yes:
+            return
+
+        self.global_progress.setValue(0)
+        self.global_progress.setVisible(True)
+
+        self._download_worker = DownloadWorker(
+            UPDATE_FILES, self.device_manager.download_dir, parent=self
+        )
+        self._download_worker.message.connect(self.log)
+        self._download_worker.progress.connect(self.global_progress.setValue)
+        self._download_worker.finished_all.connect(self._on_download_finished)
+        self._download_worker.start()
+
+    def _on_download_finished(self, success: bool) -> None:
+        self.global_progress.setVisible(False)
+        if success:
+            self.log("All flash files updated", "success")
+        else:
+            self.log("Not all flash files were updated, see the log above", "error")
+
+    # ---------------- shutdown ---------------- #
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming convention
+        if self._busy_devices:
+            answer = QMessageBox.question(
+                self,
+                "Confirm exit",
+                f"{len(self._busy_devices)} device operation(s) are still running. "
+                f"Forcing exit may interrupt a flash and corrupt the device.\n\n"
+                f"Exit anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
+        if self._download_worker is not None:
+            self._download_worker.cancel()
+            if (self._download_worker.isRunning()
+                    and not self._download_worker.wait(3000)):
+                self._download_worker.terminate()
+                self._download_worker.wait(1000)
+
         self.detector_thread.stop()
-        for worker in list(self._operation_workers):
-            worker.wait(5000)
+
+        # Bounded wait; anything still running is terminated on the exit path
+        # so that "QThread: Destroyed while thread is still running" cannot
+        # abort the process.
+        for worker in list(self._worker_pool):
+            try:
+                if worker.isRunning() and not worker.wait(5000):
+                    worker.terminate()
+                    worker.wait(1000)
+            except RuntimeError:
+                pass
+
         event.accept()
 
 
-def main():
-    """Run the application."""
+def main() -> None:
+    """Application entry point."""
+    ensure_directories()
     app = QApplication(sys.argv)
+    app.setApplicationName("Custom ROM Multi-Device Installer")
     window = ROMInstallerGUI()
     window.show()
     sys.exit(app.exec())
