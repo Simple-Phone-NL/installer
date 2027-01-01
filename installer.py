@@ -1,41 +1,82 @@
 import subprocess
 import sys
 import os
-import requests
 import time
+from getpass import getpass
 
-def remove_old_file(filename):
-    path = os.path.join(DOWNLOAD_DIR, filename)
-    if os.path.exists(path):
-        print(f"Removing old file: {filename}")
-        os.remove(path)
+from core import parts
 
-def download_file(filename, url):
-    path = os.path.join(DOWNLOAD_DIR, filename)
+def ask_login():
+    """Ask for a login until the server accepts one, then store it."""
+    if parts.login_from_env() is not None:
+        print(f"Note: {parts.ENV_USER} and {parts.ENV_PASS} are set and are used "
+              "first next time. Correct or remove them.")
+    while True:
+        user = input("Username (leave empty to stop): ").strip()
+        if not user:
+            print("No login entered, exiting.")
+            sys.exit(1)
+        login = parts.Login(user, getpass("Password (not shown): "))
+        try:
+            parts.check_login(login)
+        except parts.LoginRejected as e:
+            print(e)
+            continue
+        if not parts.save_login(login):
+            print("The login could not be stored, you will be asked again next time.")
+        return login
 
+def download_file(filename, url, login):
     print(f"Downloading {filename}...")
-    response = requests.get(url, stream=True)
-    response.raise_for_status()
 
-    total_size = int(response.headers.get('content-length', 0))
-    downloaded = 0
+    def show_progress(done, total):
+        if total > 0:
+            print(f"\r{done * 100 // total}% downloaded", end="")
 
-    with open(path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            if chunk:
-                f.write(chunk)
-                downloaded += len(chunk)
-
-                if total_size > 0:
-                    percent = downloaded * 100 // total_size
-                    print(f"\r{percent}% downloaded", end="")
-
+    try:
+        parts.download_file(url, os.path.join(DOWNLOAD_DIR, filename), login, show_progress)
+    except parts.LoginRejected:
+        raise
+    except parts.DownloadError as e:
+        raise parts.DownloadError(f"{filename}: {e}") from None
     print(f"\nFinished downloading {filename}")
 
 def update_files():
-    for filename, url in files.items():
-        remove_old_file(filename)
-        download_file(filename, url)
+    try:
+        login = parts.find_login()
+        if login is None:
+            try:
+                parts.check_login(None)
+            except parts.LoginRejected as e:
+                print(e)
+                login = ask_login()
+        while True:
+            try:
+                for filename, url in files.items():
+                    download_file(filename, url, login)
+                return
+            except parts.LoginRejected as e:
+                print(e)
+                login = ask_login()
+    except parts.DownloadError as e:
+        print(f"\nDownload failed. {e}")
+        print("Nothing was flashed.")
+        sys.exit(1)
+
+def report_updates():
+    """Tell the user about new files; never stops the program."""
+    print("Checking for new files...")
+    try:
+        new, problems = parts.check_for_updates(DOWNLOAD_DIR, parts.find_login())
+    except parts.DownloadError as e:
+        print(f"Could not check for new files. {e}\n")
+        return
+    for problem in problems:
+        print(f"Could not check {problem}")
+    if new:
+        print(f"NEW FILES AVAILABLE: {', '.join(new)}. Choose option 1 to download them.\n")
+    elif not problems:
+        print("Your files are up to date.\n")
 
 
 def run(cmd):
@@ -84,17 +125,14 @@ def sideload_software():
         run(f"{ADB} -d sideload {DOWNLOADS}/software.zip")
     except:
         sys.exit(1)
-files = {
-    "splash.img": "https://updates.simplephone.nl/builds/parts/splash.img",
-    "recovery.img": "https://updates.simplephone.nl/builds/parts/recovery.img",
-    "software.zip": "https://updates.simplephone.nl/builds/parts/software.zip",
-}
+files = parts.part_files()
 
 ADB = os.path.join("apt", "adb")
 FASTBOOT = os.path.join("apt", "fastboot")
 DOWNLOAD_DIR = "downloads"
 DOWNLOADS = os.path.join("downloads")
 
+report_updates()
 choice = input("Please choose from one of the following options: \n1 Update Files before starting (enter 1) \n2 Start from the beginning (enter 2) \n3 My device is already in fastboot (enter 3) \n4 My device is already in recovery (enter 4)\nYour choice: ")
 
 if choice == "1":

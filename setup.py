@@ -37,8 +37,8 @@ def main():
     # Check dependencies
     print("\n[3/3] Checking dependencies...")
     try:
-        import PyQt6
-        print(f"  ✓ PyQt6 (version: {PyQt6.__version__})")
+        from PyQt6.QtCore import PYQT_VERSION_STR
+        print(f"  ✓ PyQt6 (version: {PYQT_VERSION_STR})")
     except ImportError:
         print("  ❌ PyQt6 not installed")
         print("\n  Run: pip install -r requirements.txt")
@@ -49,6 +49,14 @@ def main():
         print(f"  ✓ requests")
     except ImportError:
         print("  ❌ requests not installed")
+        print("\n  Run: pip install -r requirements.txt")
+        sys.exit(1)
+
+    try:
+        import keyring
+        print(f"  ✓ keyring")
+    except ImportError:
+        print("  ❌ keyring not installed")
         print("\n  Run: pip install -r requirements.txt")
         sys.exit(1)
     

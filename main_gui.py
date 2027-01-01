@@ -33,17 +33,21 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -54,6 +58,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from core import parts
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -109,11 +115,7 @@ MODE_COLORS = {
     "Offline": "#757575",
 }
 
-UPDATE_FILES = {
-    "splash.img": "https://updates.simplephone.nl/builds/parts/splash.img",
-    "recovery.img": "https://updates.simplephone.nl/builds/parts/recovery.img",
-    "software.zip": "https://updates.simplephone.nl/builds/parts/software.zip",
-}
+UPDATE_FILES = parts.part_files()
 
 
 def ensure_directories() -> None:
@@ -606,6 +608,26 @@ class DeviceTaskWorker(QThread):
         self.finished_op.emit(self.serial, bool(success), output or "")
 
 
+class NetworkWorker(QThread):
+    """Runs one short server check off the GUI thread."""
+
+    done = pyqtSignal(object, object)  # result, DownloadError or None
+
+    def __init__(self, task: Callable[[], Any], parent=None) -> None:
+        super().__init__(parent)
+        self._task = task
+
+    def run(self) -> None:  # noqa: D102
+        result, error = None, None
+        try:
+            result = self._task()
+        except parts.DownloadError as exc:
+            error = exc
+        except Exception as exc:  # noqa: BLE001 - every failure must reach the GUI
+            error = parts.DownloadError(f"Unexpected error ({type(exc).__name__}).")
+        self.done.emit(result, error)
+
+
 class DownloadWorker(QThread):
     """Downloads the flash files in the background.
 
@@ -616,25 +638,20 @@ class DownloadWorker(QThread):
     message = pyqtSignal(str, str)   # text, level
     progress = pyqtSignal(int)       # overall percent
     finished_all = pyqtSignal(bool)  # all downloads succeeded
+    login_rejected = pyqtSignal(str)  # reason; emitted after finished_all
 
-    def __init__(self, files: Dict[str, str], download_dir: str, parent=None) -> None:
+    def __init__(self, files: Dict[str, str], download_dir: str,
+                 login: Optional[parts.Login] = None, parent=None) -> None:
         super().__init__(parent)
         self._files = files
         self._download_dir = download_dir
+        self._login = login
         self._cancel = threading.Event()
 
     def cancel(self) -> None:
         self._cancel.set()
 
     def run(self) -> None:  # noqa: D102
-        try:
-            import requests
-        except ImportError:
-            self.message.emit("The 'requests' package is not installed. "
-                              "Run: pip install requests", "error")
-            self.finished_all.emit(False)
-            return
-
         names = list(self._files.items())
         all_ok = True
         for index, (filename, url) in enumerate(names):
@@ -644,49 +661,47 @@ class DownloadWorker(QThread):
                 return
 
             target = os.path.join(self._download_dir, filename)
-            temp = target + ".part"
             self.message.emit(f"Downloading {filename}...", "progress")
-            try:
-                with requests.get(url, stream=True, timeout=(10, 60)) as response:
-                    response.raise_for_status()
-                    total = int(response.headers.get("content-length", 0) or 0)
-                    done = 0
-                    last_percent = -1
-                    with open(temp, "wb") as fh:
-                        for chunk in response.iter_content(chunk_size=256 * 1024):
-                            if self._cancel.is_set():
-                                raise RuntimeError("cancelled by user")
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            done += len(chunk)
-                            if total > 0:
-                                percent = done * 100 // total
-                                # Report every 10% to avoid signal/log churn.
-                                if percent >= last_percent + 10 or percent == 100:
-                                    last_percent = percent
-                                    self.progress.emit(
-                                        int((index + percent / 100.0) / len(names) * 100)
-                                    )
-                                    self.message.emit(
-                                        f"  {filename}: {percent}% "
-                                        f"({human_size(done)} / {human_size(total)})",
-                                        "progress",
-                                    )
+            last_percent = -1
 
-                os.replace(temp, target)  # atomic swap, no half-written file
+            def on_progress(done: int, total: int) -> None:
+                nonlocal last_percent
+                if total <= 0:
+                    return
+                percent = done * 100 // total
+                # Report every 10% to avoid signal/log churn.
+                if percent >= last_percent + 10 or (percent == 100 != last_percent):
+                    last_percent = percent
+                    self.progress.emit(
+                        int((index + percent / 100.0) / len(names) * 100)
+                    )
+                    self.message.emit(
+                        f"  {filename}: {percent}% "
+                        f"({human_size(done)} / {human_size(total)})",
+                        "progress",
+                    )
+
+            try:
+                parts.download_file(url, target, self._login, on_progress,
+                                    self._cancel.is_set)
                 self.message.emit(
                     f"{filename} downloaded ({human_size(os.path.getsize(target))})",
                     "success",
                 )
-            except Exception as exc:  # noqa: BLE001
+            except parts.LoginRejected as exc:
+                self.message.emit(f"Download stopped: {exc}", "error")
+                self.finished_all.emit(False)
+                self.login_rejected.emit(str(exc))
+                return
+            except parts.DownloadCancelled:
+                all_ok = False  # the next loop turn or the end reports it
+            except parts.DownloadError as exc:
                 all_ok = False
                 self.message.emit(f"{filename} download failed: {exc}", "error")
-                if os.path.exists(temp):
-                    try:
-                        os.remove(temp)
-                    except OSError:
-                        pass
+            except Exception as exc:  # noqa: BLE001 - the GUI must always hear back
+                all_ok = False
+                self.message.emit(
+                    f"{filename} download failed ({type(exc).__name__})", "error")
 
         self.progress.emit(100)
         self.finished_all.emit(all_ok)
@@ -779,6 +794,48 @@ class DeviceDetectorThread(QThread):
 
 
 # --------------------------------------------------------------------------- #
+# Login dialog
+# --------------------------------------------------------------------------- #
+
+class LoginDialog(QDialog):
+    """Asks for the download login. Only use this from the GUI thread."""
+
+    def __init__(self, reason: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Download login")
+
+        reason_label = QLabel(reason)
+        reason_label.setWordWrap(True)
+        self.user_edit = QLineEdit()
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout = QFormLayout(self)
+        layout.addRow(reason_label)
+        layout.addRow("Username", self.user_edit)
+        layout.addRow("Password", self.password_edit)
+        layout.addRow(self.buttons)
+
+        self.user_edit.textChanged.connect(self._update_ok)
+        self.password_edit.textChanged.connect(self._update_ok)
+        self._update_ok()
+
+    def _update_ok(self) -> None:
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
+            bool(self.user_edit.text().strip() and self.password_edit.text())
+        )
+
+    def login(self) -> parts.Login:
+        return parts.Login(self.user_edit.text().strip(), self.password_edit.text())
+
+
+# --------------------------------------------------------------------------- #
 # Main window
 # --------------------------------------------------------------------------- #
 
@@ -798,12 +855,14 @@ class ROMInstallerGUI(QMainWindow):
         self._worker_pool: List[QThread] = []
         self._progress_log_last: Dict[str, int] = {}
         self._download_worker: Optional[DownloadWorker] = None
+        self._closing = False
 
         self.setup_ui()
         self.start_device_detector()
         self.log("Application started, scanning for devices...", "info")
         self.log("[IMPORTANT] Enable 'USB debugging' on the phone and tap "
                  "'Allow' on the authorisation prompt.", "notice")
+        self.start_update_check()
 
     # ---------------- UI construction ---------------- #
 
@@ -880,8 +939,12 @@ class ROMInstallerGUI(QMainWindow):
         self.btn_update_files = self._make_button(
             "📥 Update Files", button_style, self.on_update_files
         )
+        self.btn_change_login = self._make_button(
+            "🔑 Change Download Login", button_style, self.on_change_login
+        )
         group_file_layout.addWidget(self.btn_refresh)
         group_file_layout.addWidget(self.btn_update_files)
+        group_file_layout.addWidget(self.btn_change_login)
         group_file.setLayout(group_file_layout)
 
         right_layout.addWidget(group_device)
@@ -1209,23 +1272,156 @@ class ROMInstallerGUI(QMainWindow):
         if start != QMessageBox.StandardButton.Yes:
             return
 
+        self._update_files()
+
+    def _update_files(self) -> None:
+        """Download with the known login, or first find out if one is needed."""
+        login = parts.find_login()
+        if login is not None:
+            self._start_download(login)
+        else:
+            self._check_login(None, then_download=True)
+
+    def _start_download(self, login: Optional[parts.Login]) -> None:
+        self._set_file_buttons(False)
         self.global_progress.setValue(0)
         self.global_progress.setVisible(True)
 
         self._download_worker = DownloadWorker(
-            UPDATE_FILES, self.device_manager.download_dir, parent=self
+            UPDATE_FILES, self.device_manager.download_dir, login, parent=self
         )
         self._download_worker.message.connect(self.log)
         self._download_worker.progress.connect(self.global_progress.setValue)
         self._download_worker.finished_all.connect(self._on_download_finished)
+        self._download_worker.login_rejected.connect(self._on_download_login_rejected)
         self._download_worker.start()
 
     def _on_download_finished(self, success: bool) -> None:
         self.global_progress.setVisible(False)
+        self._set_file_buttons(True)
         if success:
             self.log("All flash files updated", "success")
         else:
             self.log("Not all flash files were updated, see the log above", "error")
+
+    def _on_download_login_rejected(self, reason: str) -> None:
+        self._ask_login(reason, then_download=True)
+
+    def _set_file_buttons(self, enabled: bool) -> None:
+        self.btn_update_files.setEnabled(enabled)
+        self.btn_change_login.setEnabled(enabled)
+
+    # ---------------- download login ---------------- #
+
+    def _run_network(self, task: Callable[[], Any],
+                     on_done: Callable[[Any, Any], None]) -> None:
+        worker = NetworkWorker(task, parent=self)
+        worker.done.connect(on_done)
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._worker_pool.append(worker)
+        worker.start()
+
+    def on_change_login(self) -> None:
+        # The server has to ask for a login, or a new one cannot be verified.
+        self._check_login(None, then_download=False)
+
+    def _check_login(self, login: Optional[parts.Login], then_download: bool) -> None:
+        self._set_file_buttons(False)
+        self.log("Checking the download login...", "progress")
+        self._run_network(
+            lambda: parts.check_login(login),
+            lambda _result, error: self._on_login_checked(login, then_download, error),
+        )
+
+    def _on_login_checked(self, login: Optional[parts.Login], then_download: bool,
+                          error: Optional[parts.DownloadError]) -> None:
+        self._set_file_buttons(True)
+        if self._closing:
+            return
+        if isinstance(error, parts.LoginRejected):
+            if login is not None:
+                self.log(str(error), "error")
+            self._ask_login(str(error), then_download)
+            return
+        if error is not None:
+            self.log(f"The download login could not be checked: {error}", "error")
+            return
+
+        if login is not None:
+            if parts.save_login(login):
+                self.log("Download login accepted and stored", "success")
+            else:
+                self.log("Download login accepted, but it could not be stored; "
+                         "you will be asked again next time", "notice")
+        if then_download:
+            self._start_download(login)
+        elif login is not None:
+            self.start_update_check()
+        else:
+            QMessageBox.information(
+                self, "Download login",
+                "The server does not ask for a login at the moment, so a new "
+                "login cannot be verified. Nothing was changed.")
+
+    def _ask_login(self, reason: str, then_download: bool) -> None:
+        if self._closing:
+            return
+        if parts.login_from_env() is not None:
+            reason += (f"\n\nNote: {parts.ENV_USER} and {parts.ENV_PASS} are set and "
+                       f"are always used first. Correct or remove them as well.")
+        dialog = LoginDialog(reason, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        login = dialog.login() if accepted else None
+        dialog.deleteLater()
+        if login is None:
+            self.log("No new login entered", "info")
+            return
+        self._check_login(login, then_download)
+
+    # ---------------- update check ---------------- #
+
+    def start_update_check(self) -> None:
+        """Look for new files in the background; this never downloads anything."""
+        login = parts.find_login()
+        download_dir = self.device_manager.download_dir
+        self._run_network(
+            lambda: parts.check_for_updates(download_dir, login),
+            self._on_updates_checked,
+        )
+
+    def _on_updates_checked(self, result: Any,
+                            error: Optional[parts.DownloadError]) -> None:
+        if self._closing:
+            return
+        if error is not None:
+            hint = (" Use 'Change Download Login' to enter it."
+                    if isinstance(error, parts.LoginRejected) else "")
+            self.log(f"Could not check for new files: {error}{hint}", "notice")
+            return
+        new, problems = result
+        for problem in problems:
+            self.log(f"Could not check {problem}", "notice")
+        if not new:
+            if not problems:
+                self.log("The flash files are up to date", "info")
+            return
+
+        names = ", ".join(new)
+        self.log(f"New files available: {names}", "notice")
+        # Do not interrupt a download, a login check or another open dialog.
+        if (not self.btn_update_files.isEnabled()
+                or QApplication.activeModalWidget() is not None):
+            return
+        answer = QMessageBox.question(
+            self, "New files available",
+            f"New files are available on the server:\n\n{names}\n\n"
+            f"Download all flash files now? This replaces the files in the "
+            f"downloads folder.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._update_files()
 
     # ---------------- shutdown ---------------- #
 
@@ -1244,6 +1440,7 @@ class ROMInstallerGUI(QMainWindow):
                 event.ignore()
                 return
 
+        self._closing = True
         if self._download_worker is not None:
             self._download_worker.cancel()
             if (self._download_worker.isRunning()
